@@ -7,7 +7,6 @@ const https = require('https');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const musicMetadata = require('music-metadata');
-const NodeID3 = require('node-id3');
 
 app.setName('Audex');
 
@@ -749,12 +748,12 @@ ipcMain.handle('music:parseMetadata', async (event, filePath) => {
       title: metadata.common.title || path.basename(filePath, path.extname(filePath)),
       artist: metadata.common.artist || 'Unknown Artist',
       album: metadata.common.album || 'Unknown Album',
-      albumArtist: metadata.common.albumartist || '',
+      albumArtist: metadata.common.albumArtist || '',
       year: metadata.common.year || '',
-      genre: (metadata.common.genre || []).join(', '),
-      trackNo: metadata.common.track && metadata.common.track.no ? String(metadata.common.track.no) : '',
-      discNo: metadata.common.disk && metadata.common.disk.no ? String(metadata.common.disk.no) : '',
-      comment: (metadata.common.comment && metadata.common.comment[0]) || '',
+      genre: (metadata.common.genres || []).join(', '),
+      trackNo: metadata.common.trackNumber ? String(metadata.common.trackNumber) : '',
+      discNo: metadata.common.discNumber ? String(metadata.common.discNumber) : '',
+      comment: (metadata.common.comments && metadata.common.comments[0] && metadata.common.comments[0].text) || '',
       duration: metadata.format.duration || 0,
       quality: buildQuality(metadata.format),
       hasCover: !!(metadata.common.picture && metadata.common.picture.length > 0),
@@ -790,24 +789,51 @@ ipcMain.handle('audio:readFile', async (event, filePath) => {
 });
 
 ipcMain.handle('music:writeMetadata', async (event, { filePath, tags }) => {
-  if (path.extname(filePath).toLowerCase() !== '.mp3') {
-    return { success: false, error: 'Запись тегов поддерживается только для MP3' };
-  }
   try {
-    const id3Tags = {
-      title: tags.title,
-      artist: tags.artist,
-      album: tags.album,
-      performerInfo: tags.albumArtist || undefined,
-      year: tags.year ? String(tags.year) : undefined,
-      genre: tags.genre || undefined,
-      trackNumber: tags.trackNo || undefined,
-      partOfSet: tags.discNo || undefined,
-      comment: tags.comment ? { language: 'eng', text: tags.comment } : undefined,
+    const file = await musicMetadata.MediaFile.open(filePath);
+    const { common, format, native } = file.metadata;
+    // An omitted field is left untouched, a cleared field is removed from the file.
+    const setText = (field, value) => {
+      if (value !== undefined) common[field] = String(value).trim() || null;
     };
-    Object.keys(id3Tags).forEach(k => id3Tags[k] === undefined && delete id3Tags[k]);
-    const ok = NodeID3.update(id3Tags, filePath);
-    return { success: !!ok };
+    // Accepts "3" or "3/12"; without a total the existing one is kept.
+    const setNumber = (number, total, value) => {
+      if (value === undefined) return;
+      const [no, of] = String(value).split('/').map(part => parseInt(part, 10) || null);
+      common[number] = no;
+      if (of || !no) common[total] = of || null;
+    };
+    setText('title', tags.title);
+    setText('artist', tags.artist);
+    setText('album', tags.album);
+    setText('albumArtist', tags.albumArtist);
+    if (tags.year !== undefined) common.year = parseInt(tags.year, 10) || null;
+    if (tags.genre !== undefined) {
+      const genres = String(tags.genre).split(',').map(genre => genre.trim()).filter(Boolean);
+      common.genres = genres.length ? genres : null;
+    }
+    setNumber('trackNumber', 'trackTotal', tags.trackNo);
+    setNumber('discNumber', 'discTotal', tags.discNo);
+    const comment = common.comments && common.comments[0] && common.comments[0].text || '';
+    if (tags.comment !== undefined && tags.comment !== comment) common.comments = tags.comment || null;
+
+    // ID3v2.2/v2.3 tags are rewritten as ID3v2.4 from the common fields;
+    // carry the user-defined text frames (TXXX) over as well.
+    const legacy = (format.tagTypes || []).filter(type => type === 'ID3v2.2' || type === 'ID3v2.3');
+    if (legacy.length) {
+      common.native = {};
+      for (const type of legacy) {
+        for (const { id, value } of native[type] || []) {
+          if (id !== 'TXX' && !id.startsWith('TXXX:')) continue;
+          // ID3v2.2 lists these as TXX with a "description\0text" value.
+          const [description, text] = id === 'TXX' ? String(value).split('\0') : [id.slice(5), value];
+          const key = `TXXX:${description}`;
+          (common.native[key] = common.native[key] || []).push(text);
+        }
+      }
+    }
+    await file.save({ replaceId3: legacy.length > 0 });
+    return { success: true };
   } catch (err) {
     return { success: false, error: String(err) };
   }
